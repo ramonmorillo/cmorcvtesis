@@ -93,6 +93,23 @@ export async function createIntervention(input: NewInterventionInput) {
 }
 
 
+export async function deleteIntervention(id: string) {
+  if (!supabase) {
+    return { errorMessage: 'Supabase no está configurado. No se puede eliminar la intervención.' };
+  }
+
+  const { data, error } = await supabase.from('interventions').delete().eq('id', id).select('id');
+
+  if (error) {
+    return { errorMessage: extractErrorMessage(error) };
+  }
+  if (!data || data.length === 0) {
+    return { errorMessage: 'No se eliminó ninguna intervención (sin permisos o ya no existe).' };
+  }
+
+  return { errorMessage: null };
+}
+
 export async function updateIntervention(id: string, input: UpdateInterventionInput) {
   if (!supabase) {
     return { data: null, errorMessage: 'Supabase no está configurado. No se puede actualizar la intervención.' };

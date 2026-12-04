@@ -40,7 +40,14 @@ function formatValue(value: number): string {
 }
 
 function buildPoints(entries: ClinicalAssessmentHistoryEntry[], key: TrendParameterKey): TrendPoint[] {
-  return entries
+  // Orden cronológico ascendente (más antigua → más reciente), independiente del orden de entrada.
+  const sorted = [...entries].sort((a, b) => {
+    const dateA = a.visit_date ?? a.scheduled_date;
+    const dateB = b.visit_date ?? b.scheduled_date;
+    if (dateA && dateB && dateA !== dateB) return dateA < dateB ? -1 : 1;
+    return (a.visit_number ?? 0) - (b.visit_number ?? 0);
+  });
+  return sorted
     .map((entry) => ({
       visitId: entry.visit_id,
       label: formatVisitLabel(entry),
