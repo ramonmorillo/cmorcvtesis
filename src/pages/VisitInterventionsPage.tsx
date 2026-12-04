@@ -11,6 +11,7 @@ import { CMO_LEVEL_META } from '../constants/cmoLevels';
 import { getCmoScoreByVisit, listCmoScoresByPatient, type CmoScoreRecord } from '../services/cmoScoreService';
 import {
   createIntervention,
+  deleteIntervention,
   updateIntervention,
   listInterventionsByVisit,
   type Intervention,
@@ -299,6 +300,24 @@ export function VisitInterventionsPage() {
     setOtherIntervention(catalogItem ? '' : item.intervention_type);
   };
 
+  const handleDeleteIntervention = async (item: Intervention) => {
+    if (!window.confirm(`¿Eliminar la intervención «${item.intervention_type}» de esta visita?`)) return;
+
+    setErrorMessage(null);
+    const result = await deleteIntervention(item.id);
+    if (result.errorMessage) {
+      setErrorMessage(result.errorMessage);
+      return;
+    }
+
+    if (editingInterventionId === item.id) {
+      setEditingInterventionId(null);
+      setOtherIntervention('');
+      setForm((prev) => ({ ...prev, intervention_code: '', intervention_type: '', intervention_domain: '', cmo_pillar: '', outcome: '', notes: '' }));
+    }
+    await loadInterventions();
+  };
+
   const isOtherIntervention = form.intervention_code === OTHER_INTERVENTION_CODE;
 
   return (
@@ -434,7 +453,10 @@ export function VisitInterventionsPage() {
                   {item.outcome?.trim() ? <p className="intervention-note"><strong>Resultado:</strong> {item.outcome.trim()}</p> : null}
                   {item.notes?.trim() ? <p className="intervention-note"><strong>Notas:</strong> {item.notes.trim()}</p> : null}
                 </div>
-                <button type="button" className="secondary button-sm" onClick={() => handleEditIntervention(item)}>Editar intervención</button>
+                <div className="actions-inline">
+                  <button type="button" className="secondary button-sm" onClick={() => handleEditIntervention(item)}>Editar intervención</button>
+                  <button type="button" className="button-danger button-sm" onClick={() => void handleDeleteIntervention(item)}>Eliminar</button>
+                </div>
               </li>
             ))}
           </ul>
