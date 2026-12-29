@@ -29,47 +29,36 @@ export async function fetchAllRows(
   }
 }
 
-type TableSource = { table: string; select: string; optional?: boolean };
+type TableSource = { table: string; select?: string; key?: string; optional?: boolean };
 
-const TABLE_SOURCES: Record<keyof RawExportData, TableSource> = {
-  patients: {
-    table: 'patients',
-    select: 'id,study_code,inclusion_date,age_at_inclusion,sex,created_at,screening_date,pharmacy_site,consent_signed,inclusion_ok,exclusion_reason,recruitment_status,cardiovascular_disease_established,hypertension,dyslipidemia,diabetes,chronic_kidney_disease,obesity,notes',
-  },
-  visits: {
-    table: 'visits',
-    select: 'id,patient_id,visit_type,visit_number,visit_date,scheduled_date,created_at,visit_status,extraordinary_reason,notes',
-  },
-  cmoScores: { table: 'cmo_scores', select: 'visit_id,score,priority,calculated_priority,priority_override_reason,factors' },
-  interventions: {
-    table: 'interventions',
-    select: 'id,visit_id,intervention_type,intervention_domain,priority_level,delivered,linked_to_cmo_level,outcome,notes,created_at',
-  },
-  assessments: {
-    table: 'clinical_assessments',
-    select: 'visit_id,education_level,pregnancy_postpartum,biological_sex,race_ethnicity_risk,hypertension_present,cv_pathology_present,comorbidities_present,recent_cvd_12m,hospital_er_use_12m,physical_activity_pattern,social_support_absent,psychosocial_stress,chronic_med_count,recent_regimen_change,regimen_complexity_present,adherence_problem,systolic_bp,diastolic_bp,heart_rate,weight_kg,height_cm,bmi,waist_cm,ldl_mg_dl,hdl_mg_dl,non_hdl_mg_dl,fasting_glucose_mg_dl,hba1c_pct,score2_value,framingham_value,cv_risk_level,smoker_status,diet_score,adverse_events_count,high_risk_medication_present,alcohol_use,physical_activity_level,safety_incidents,created_at,updated_at',
-  },
-  questionnaires: { table: 'questionnaire_responses', select: 'visit_id,questionnaire_code,responses,created_at,updated_at' },
-  processRecords: {
-    table: 'visit_process_records',
-    select: 'visit_id,total_session_minutes,additional_admin_minutes,stratification_performed,stratification_level,stratification_completed_correctly,intervention_registered,intervention_count,recommendation_to_professional,recommendation_status,patient_continues_program,dropout_reason,operational_incidents,equipment_cost,additional_material_cost,other_costs,created_at,updated_at',
-  },
+// Se leen todas las columnas: así `cobertura_columnas.csv` detecta las que se añadan en el futuro.
+const TABLE_SOURCES: Required<{ [K in keyof RawExportData]: TableSource }> = {
+  patients: { table: 'patients' },
+  visits: { table: 'visits' },
+  cmoScores: { table: 'cmo_scores' },
+  interventions: { table: 'interventions' },
+  assessments: { table: 'clinical_assessments' },
+  questionnaires: { table: 'questionnaire_responses' },
+  processRecords: { table: 'visit_process_records' },
   medications: {
     table: 'patient_medications',
-    select: 'id,patient_id,medication_catalog_id,catalog_concept_id,catalog_product_id,selection_source,selected_label_snapshot,dose_text,frequency_text,route_text,indication,start_date,end_date,is_active,notes,created_at,updated_at,medication_catalog:medication_catalog_id(display_name,active_ingredient,atc_code,strength,form,route,source,source_code)',
+    select: '*,medication_catalog:medication_catalog_id(display_name,active_ingredient,atc_code,strength,form,route,source,source_code)',
   },
-  medicationEvents: { table: 'visit_medication_events', select: 'visit_id,patient_medication_id,event_type,old_value,new_value,created_at' },
-  costItems: {
-    table: 'visit_cost_items',
-    select: 'visit_id,patient_id,concept_label_snapshot,quantity,unit_price_applied,price_source,price_applied_at,notes,created_at',
-    optional: true,
-  },
-  planItems: {
-    table: 'visit_plan_items',
-    select: 'patient_id,origin_visit_id,kind,label,catalog_code,status,completed_visit_id,completed_at,outcome_note,dropped_reason,created_at',
-    optional: true,
-  },
-  documents: { table: 'visit_documents', select: 'visit_id,document_type,mime_type,file_size,notes,created_at', optional: true },
+  medicationEvents: { table: 'visit_medication_events' },
+  costItems: { table: 'visit_cost_items', optional: true },
+  planItems: { table: 'visit_plan_items', optional: true },
+  documents: { table: 'visit_documents', optional: true },
+  medicationCatalog: { table: 'medication_catalog', optional: true },
+  drugConcepts: { table: 'med_catalog_concepts', optional: true },
+  drugProducts: { table: 'med_catalog_products', optional: true },
+  costCatalog: { table: 'cost_catalog_items', optional: true },
+  coordinationEvents: { table: 'coordination_events', optional: true },
+  feasibilityMetrics: { table: 'feasibility_metrics', optional: true },
+  medicationRecords: { table: 'medication_records', optional: true },
+  reportedOutcomes: { table: 'patient_reported_outcomes', optional: true },
+  customFields: { table: 'visit_custom_fields', optional: true },
+  cmoConfig: { table: 'cmo_config', optional: true },
+  importReceipts: { table: 'medication_import_receipts', key: 'operation_id', optional: true },
 };
 
 /** PostgREST PGRST205 / Postgres 42P01. */
@@ -77,13 +66,13 @@ const isMissingTable = (error: QueryError) => error.code === 'PGRST205' || error
 
 async function readExportData(client: NonNullable<typeof supabase>): Promise<RawExportData> {
   const entries = await Promise.all(
-    Object.entries(TABLE_SOURCES).map(async ([key, { table, select, optional }]) => {
+    Object.entries(TABLE_SOURCES).map(async ([name, { table, select = '*', key = 'id', optional }]: [string, TableSource]) => {
       const { data, error } = await fetchAllRows((from, to) =>
-        client.from(table).select(select).order('created_at', { ascending: true }).order('id', { ascending: true }).range(from, to),
+        client.from(table).select(select).order('created_at', { ascending: true }).order(key, { ascending: true }).range(from, to),
       );
-      if (error && optional && isMissingTable(error)) return [key, null];
+      if (error && optional && isMissingTable(error)) return [name, null];
       if (error) throw new Error(`No se ha descargado nada. Error al leer la tabla ${table}: ${error.message}`);
-      return [key, data];
+      return [name, data];
     }),
   );
   return Object.fromEntries(entries) as RawExportData;
