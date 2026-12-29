@@ -99,36 +99,43 @@ export function sanitizeSpssVarName(
 
 interface SpssTypeInfo {
   isString: boolean;
-  /** For strings: byte width (multiple of 8, 8–120). For numerics: 0. */
+  /** For strings: byte width (multiple of 8, 8–248). For numerics: 0. */
   stringWidth: number;
-  /** SPSS format type code: 5=F (numeric), 1=A (string). */
+  /** SPSS format type code: 5=F (numeric), 1=A (string), 38=EDATE (date). */
   formatType: number;
   /** Decimal places for numeric variables. */
   formatDecimals: number;
 }
 
+/** Columnas de fecha: `*_date`, `*_date_real` y `fecha_*`. */
+const DATE_COLUMN = /(_date|_date_real)$|^fecha_/;
+
+/** Segundos desde el 14-10-1582, origen del calendario de SPSS. null si no es una fecha válida. */
+function toSpssDate(value: string): number | null {
+  const ms = Date.parse(value.slice(0, 10) + 'T00:00:00Z');
+  return Number.isFinite(ms) ? (ms - Date.UTC(1582, 9, 14)) / 1000 : null;
+}
+
 function inferSpssType(header: string, values: (string | number)[]): SpssTypeInfo {
+  if (DATE_COLUMN.test(header)) {
+    return { isString: false, stringWidth: 0, formatType: 38, formatDecimals: 0 };
+  }
+
   // Explicitly numeric column name patterns
   const numericPattern =
     /^(score_|nivel_|IEXPAC|Morisky|EQ5D_vas|edad|visit_number|n_|weight_|height_|bmi|waist_|ldl_|hdl_|non_hdl_|fasting_|hba1c_|score2_|framingham_|diet_|adverse_|chronic_|delta_|polypharmacy$|active_medications_count$|linked_to_cmo_level$|systolic_|diastolic_|heart_rate$|is_active$|high_risk_medication_present$|n_intervenciones$)/;
 
-  if (numericPattern.test(header)) {
-    const hasDecimals = values.some((v) => {
-      const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''));
-      return Number.isFinite(n) && n !== Math.floor(n);
-    });
-    return { isString: false, stringWidth: 0, formatType: 5, formatDecimals: hasDecimals ? 2 : 0 };
-  }
-
-  // Heuristic: if all non-empty values parse as finite numbers, treat as numeric
   const nonEmpty = values.filter((v) => v !== null && v !== undefined && v !== '');
+  // Numérica solo si todos los valores lo son (un cero a la izquierda indica un código).
+  // Una columna vacía conserva el tipo que sugiere su nombre.
   const allNumeric =
-    nonEmpty.length > 0 &&
-    nonEmpty.every((v) => {
-      if (typeof v === 'number') return Number.isFinite(v);
-      const s = String(v).trim();
-      return s !== '' && !isNaN(Number(s));
-    });
+    nonEmpty.length === 0
+      ? numericPattern.test(header)
+      : nonEmpty.every((v) => {
+          if (typeof v === 'number') return Number.isFinite(v);
+          const s = String(v).trim();
+          return s !== '' && !isNaN(Number(s)) && !/^0\d/.test(s);
+        });
 
   if (allNumeric) {
     const hasDecimals = nonEmpty.some((v) => {
@@ -140,7 +147,7 @@ function inferSpssType(header: string, values: (string | number)[]): SpssTypeInf
 
   // String variable: determine width from actual data
   const maxBytes = Math.max(8, ...nonEmpty.map((v) => enc.encode(String(v)).length));
-  const capped = Math.min(120, maxBytes);
+  const capped = Math.min(248, maxBytes);
   const stringWidth = Math.ceil(capped / 8) * 8; // round up to 8-byte boundary
   return { isString: true, stringWidth, formatType: 1, formatDecimals: 0 };
 }
@@ -192,7 +199,7 @@ export function buildSavFile(
       isString: typeInfo.isString,
       stringWidth: typeInfo.stringWidth,
       formatType: typeInfo.formatType,
-      formatWidth: typeInfo.isString ? typeInfo.stringWidth : 8,
+      formatWidth: typeInfo.isString ? typeInfo.stringWidth : typeInfo.formatType === 38 ? 10 : 8,
       formatDecimals: typeInfo.formatDecimals,
       valueLabels: valLabels[h] ?? {},
     };
@@ -275,7 +282,8 @@ export function buildSavFile(
   // ══ Records 3+4: Value labels ═══════════════════════════════════════════════
   for (const v of vars) {
     const entries = Object.entries(v.valueLabels);
-    if (entries.length === 0) continue;
+    // El registro de etiquetas de valor no admite cadenas de más de 8 bytes.
+    if (entries.length === 0 || (v.isString && v.stringWidth > 8)) continue;
 
     const idx = fileVarIndex.get(v.shortName);
     if (idx === undefined) continue;
@@ -369,8 +377,8 @@ export function buildSavFile(
         if (raw === null || raw === undefined || raw === '') {
           w.f64(SPSS_SYSMIS);
         } else {
-          const num = typeof raw === 'number' ? raw : parseFloat(String(raw));
-          w.f64(Number.isFinite(num) ? num : SPSS_SYSMIS);
+          const num = v.formatType === 38 ? toSpssDate(String(raw)) : typeof raw === 'number' ? raw : parseFloat(String(raw));
+          w.f64(num !== null && Number.isFinite(num) ? num : SPSS_SYSMIS);
         }
       }
     }
