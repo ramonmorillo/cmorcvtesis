@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildExportTables, buildSpsSyntax, type ExportTable, type RawExportData } from '../src/services/exportRows';
+import { buildExportTables, buildSpsSyntax, COLUMN_COVERAGE, type ExportTable, type RawExportData } from '../src/services/exportRows';
 import { buildExportFiles, EXPORT_PAGE_SIZE, fetchAllRows } from '../src/services/exportService';
 
 // Todos los datos son ficticios.
@@ -8,7 +8,7 @@ const u = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}
 const t = (d: number) => `2026-01-${String(d).padStart(2, '0')}T10:00:00+00:00`;
 const cat = { display_name: 'Farmaco A', active_ingredient: 'a', atc_code: 'C10AA05', strength: '10 mg', form: 'comp', route: 'oral', source: 'external_cima', source_code: '12345' };
 const med = (n: number, extra: object) => ({ id: u(n), patient_id: u(1), medication_catalog_id: u(900), catalog_concept_id: null, catalog_product_id: null, selection_source: 'cima', selected_label_snapshot: 'Farmaco A', dose_text: '1', frequency_text: '24h', route_text: 'oral', indication: 'HTA', start_date: '2025-01-01', end_date: null, is_active: true, notes: 'nota med', created_at: t(n - 39), updated_at: t(n - 39), medication_catalog: cat, ...extra });
-const q = (n: number, visit: number, code: string, responses: object) => ({ id: u(n), visit_id: u(visit), questionnaire_code: code, measurement_id: null, responses, created_at: t(2), updated_at: t(3), visits: { patient_id: u(1), visit_type: 'baseline' } });
+const q = (n: number, visit: number, code: string, responses: object) => ({ id: u(n), visit_id: u(visit), questionnaire_code: code, measurement_id: null, responses, created_at: t(2), updated_at: t(3) });
 const db: Record<string, any[]> = {
   patients: [
     { id: u(1), study_code: 'FICT-1', inclusion_date: '2026-01-02', age_at_inclusion: 60, sex: 'female', created_at: t(1), screening_date: '2026-01-01', pharmacy_site: 'S', consent_signed: true, inclusion_ok: true, exclusion_reason: null, recruitment_status: 'active', cardiovascular_disease_established: 'no', hypertension: 'yes', dyslipidemia: 'yes', diabetes: 'no', chronic_kidney_disease: 'unknown', obesity: 'no', notes: 'nota paciente' },
@@ -144,13 +144,9 @@ describe('exportación completa', () => {
     expect(content).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
   });
 
-  it('cuenta en el control las puntuaciones sin visita', () => {
-    expect(table('control_exportacion.csv').rows.find((row) => row.tabla === 'cmo_scores')).toMatchObject({
-      filas_leidas: 2,
-      filas_exportadas: 1,
-      diferencia: 1,
-      motivo: 'puntuación sin visita asociada',
-    });
+  it('exporta aparte las puntuaciones sin visita, sin asignarlas a nadie', () => {
+    expect(table('puntuaciones_sin_visita.csv').rows).toEqual([expect.objectContaining({ puntuacion_id: 'S0001', score: 5, priority: 3 })]);
+    expect(table('control_exportacion.csv').rows.find((row) => row.tabla === 'cmo_scores')).toMatchObject({ filas_leidas: 2, filas_exportadas: 2, diferencia: 0 });
   });
 
   it('omite una tabla opcional inexistente y lo indica', () => {
@@ -202,5 +198,71 @@ describe('lectura paginada', () => {
       from === 0 ? { data: [{ n: 1 }], error: null } : { data: null, error: { message: 'fallo' } },
     );
     expect(result).toEqual({ data: [], error: { message: 'fallo' } });
+  });
+});
+
+describe('no queda ningún dato fuera', () => {
+  // Cada columna no excluida recibe un valor único que debe aparecer en algún archivo.
+  const sentinelData = () => {
+    let counter = 0;
+    const next = () => (counter += 1);
+    const row = (tabla: string, keys: Record<string, unknown>) => {
+      const values = Object.entries(COLUMN_COVERAGE[tabla])
+        .filter(([, destino]) => !destino.startsWith('EXCLUIDA'))
+        .map(([column]) => {
+          const n = next();
+          const isDate = column.endsWith('_date') || column.endsWith('_at');
+          return [column, isDate ? new Date(Date.UTC(2000, 0, n)).toISOString().slice(0, 10) : `dato${n}x`];
+        });
+      return { ...Object.fromEntries(values), ...keys };
+    };
+    const change = () => Object.fromEntries(['dose_text', 'frequency_text', 'route_text', 'indication', 'start_date', 'end_date', 'is_active', 'notes', 'selection_source'].map((field) => [field, `cambio${next()}x`]));
+
+    const data: RawExportData = {
+      patients: [row('patients', { id: 'p', created_at: '1999-01-01' })],
+      visits: [row('visits', { id: 'v', patient_id: 'p' })],
+      cmoScores: [row('cmo_scores', { visit_id: 'v', factors: [{ code: 'factorC', label: 'factorL', points: 'factorP', rationale: 'factorR' }] })],
+      interventions: [row('interventions', { id: 'i', visit_id: 'v' })],
+      assessments: [row('clinical_assessments', { visit_id: 'v' })],
+      questionnaires: [row('questionnaire_responses', { visit_id: 'v', questionnaire_code: 'IEXPAC', responses: { q1: 'respuesta1x' } })],
+      processRecords: [row('visit_process_records', { visit_id: 'v' })],
+      medications: [{
+        ...row('patient_medications', { id: 'm', patient_id: 'p', medication_catalog_id: 'mc', catalog_concept_id: 'c', catalog_product_id: 'pr', selected_source_payload: { psum: 'ficha1x' } }),
+        medication_catalog: row('medication_catalog', {}),
+      }],
+      medicationEvents: [row('visit_medication_events', { visit_id: 'v', patient_medication_id: 'm', event_type: 'modified', old_value: change(), new_value: change() })],
+      medicationCatalog: [],
+      drugConcepts: [row('med_catalog_concepts', { id: 'c' })],
+      drugProducts: [row('med_catalog_products', { id: 'pr' })],
+      costItems: [row('visit_cost_items', { visit_id: 'v', patient_id: 'p', catalog_item_id: 'cc', quantity: 7, unit_price_applied: 3, price_source: 'manual' })],
+      costCatalog: [row('cost_catalog_items', { id: 'cc' })],
+      planItems: [row('visit_plan_items', { patient_id: 'p', origin_visit_id: 'v', completed_visit_id: 'v' })],
+      documents: [row('visit_documents', { visit_id: 'v' })],
+      customFields: [{ id: 'f', visit_id: 'v', field_key: 'campo1x', field_value: 'valor1x', created_at: '2026-01-01' }],
+    };
+    return data;
+  };
+
+  it('cada columna registrada aparece en alguno de los archivos', () => {
+    const data = sentinelData();
+    const result = buildExportTables(data);
+    const content = result
+      .filter((item) => !['diccionario_variables.csv', 'cobertura_columnas.csv'].includes(item.fileName))
+      .flatMap((item) => item.rows.flatMap((row) => Object.values(row)))
+      .join('|');
+    const sentinels = JSON.stringify(data).match(/(dato|cambio|ficha|respuesta|campo|valor)\d+x|factor[CLPR]/g) ?? [];
+    // Los valores de cantidad, precio y origen del coste son numéricos o codificados y se fijan aparte.
+    expect(sentinels.filter((value) => !content.includes(value))).toEqual([]);
+    expect(result.find((item) => item.fileName === 'costes_por_visita.csv')?.rows[0]).toMatchObject({ cantidad: 7, precio_unitario_aplicado: 3, origen_precio: 'manual' });
+    expect(result.find((item) => item.fileName === 'visit_custom_fields.csv')?.rows[0]).toMatchObject({ visit_id: 'V00001', patient_id: 'P0001', field_value: 'valor1x' });
+  });
+
+  it('señala las columnas que la exportación no conoce', () => {
+    const data = raw();
+    data.visits = [{ ...db.visits[0], columna_nueva: 1 }];
+    const coverage = buildExportTables(data).find((item) => item.fileName === 'cobertura_columnas.csv');
+    expect(coverage?.rows.filter((row) => String(row.destino).startsWith('SIN EXPORTAR'))).toEqual([
+      expect.objectContaining({ tabla: 'visits', columna: 'columna_nueva' }),
+    ]);
   });
 });

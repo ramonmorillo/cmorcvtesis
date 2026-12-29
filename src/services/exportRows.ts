@@ -181,7 +181,29 @@ export type RawExportData = {
   costItems: Row[] | null;
   planItems: Row[] | null;
   documents: Row[] | null;
+  medicationCatalog?: Row[] | null;
+  drugConcepts?: Row[] | null;
+  drugProducts?: Row[] | null;
+  costCatalog?: Row[] | null;
+  /** Tablas que hoy la aplicación no rellena: solo generan archivo si tienen filas. */
+  coordinationEvents?: Row[] | null;
+  feasibilityMetrics?: Row[] | null;
+  medicationRecords?: Row[] | null;
+  reportedOutcomes?: Row[] | null;
+  customFields?: Row[] | null;
+  cmoConfig?: Row[] | null;
+  importReceipts?: Row[] | null;
 };
+
+const OTHER_TABLES = [
+  ['coordinationEvents', 'coordination_events'],
+  ['feasibilityMetrics', 'feasibility_metrics'],
+  ['medicationRecords', 'medication_records'],
+  ['reportedOutcomes', 'patient_reported_outcomes'],
+  ['customFields', 'visit_custom_fields'],
+  ['cmoConfig', 'cmo_config'],
+  ['importReceipts', 'medication_import_receipts'],
+] as const;
 
 export type ExportValue = string | number;
 
@@ -299,6 +321,14 @@ const PROCESS_FIELDS = [
 ];
 
 const MEDICATION_CHANGE_FIELDS = ['dose_text', 'frequency_text', 'route_text', 'indication', 'start_date', 'end_date', 'is_active'];
+/** Se añadieron después; van al final de eventos_medicacion.csv. */
+const MEDICATION_EXTRA_CHANGE_FIELDS = ['notes', 'selection_source', 'medicamento'];
+const CONCEPT_FIELDS = ['canonical_name', 'strength_text', 'pharmaceutical_form', 'pharmaceutical_form_simplified', 'route_default', 'is_combination', 'atc_codes', 'source_priority', 'normalization_status'];
+const PRODUCT_FIELDS = ['source', 'cima_cn', 'cima_nregistro', 'cima_name', 'labtitular', 'commercialized', 'authorization_status', 'pharmaceutical_form', 'pharmaceutical_form_simplified', 'routes', 'atc_codes', 'vmp', 'vmpp', 'last_synced_at', 'raw_payload'];
+const CONCEPT_COLUMNS = CONCEPT_FIELDS.map((field) => `concepto_${field}`);
+const PRODUCT_COLUMNS = PRODUCT_FIELDS.map((field) => `producto_${field}`);
+const prefixed = (prefix: string, row: Row | undefined, fields: readonly string[]): Row =>
+  Object.fromEntries(fields.map((field) => [`${prefix}_${field}`, row?.[field]]));
 
 const range = (count: number) => Array.from({ length: count }, (_, index) => index + 1);
 
@@ -344,6 +374,29 @@ function makeTable(fileName: string, sheetName: string, columns: string[], rows:
 }
 
 export const VARIABLE_LABELS: Record<string, string> = {
+  puntuacion_id: 'Identificador de puntuación sin visita',
+  score: 'Puntuación CMO total',
+  priority: 'Nivel CMO final',
+  calculated_priority: 'Nivel CMO calculado por el modelo',
+  level: 'Nivel en texto',
+  factors: 'Factores de la puntuación (JSON)',
+  recommendations: 'Recomendaciones (JSON)',
+  age_years: 'Edad registrada en la evaluación',
+  cmo_level: 'Nivel CMO en texto',
+  cmo_notes: 'Notas de la puntuación CMO',
+  cmo_recommendations: 'Recomendaciones de la puntuación CMO (JSON)',
+  fecha_registro_cmo: 'Fecha de registro de la puntuación (UTC)',
+  fecha_modificacion_cmo: 'Fecha de modificación de la puntuación (UTC)',
+  intervention_pillar: 'Pilar de la intervención (campo alternativo)',
+  pricing_mode: 'Modalidad de precio en el catálogo',
+  notes_antes: 'Notas antes del cambio',
+  notes_despues: 'Notas después del cambio',
+  selection_source_antes: 'Origen de selección antes del cambio',
+  selection_source_despues: 'Origen de selección después del cambio',
+  medicamento_antes: 'Medicamento antes del cambio',
+  medicamento_despues: 'Medicamento después del cambio',
+  columna: 'Columna de la base de datos',
+  destino: 'Dónde se exporta o por qué se excluye',
   score_iexpac: 'IEXPAC puntuación (0-10)',
   score_morisky: 'Morisky-Green resultado',
   score_eq5d_vas: 'EQ-5D EVA puntuación',
@@ -586,7 +639,9 @@ const FILE_LABEL_OVERRIDES: Record<string, Record<string, string>> = {
 };
 
 export function variableLabel(fileName: string, column: string): string {
-  return FILE_LABEL_OVERRIDES[fileName]?.[column] ?? VARIABLE_LABELS[column] ?? column;
+  const prefixedLabel = /^(ficha|concepto|producto)_(.+)$/.exec(column);
+  const fallback = prefixedLabel && `${{ ficha: 'Ficha CIMA', concepto: 'Concepto farmacológico', producto: 'Presentación' }[prefixedLabel[1] as 'ficha']}: ${prefixedLabel[2]}`;
+  return FILE_LABEL_OVERRIDES[fileName]?.[column] ?? VARIABLE_LABELS[column] ?? fallback ?? column;
 }
 
 const YES_NO = { '0': 'No', '1': 'Sí' };
@@ -654,6 +709,154 @@ function buildDictionary(tables: ExportTable[]): ExportTable {
     }),
   );
   return makeTable('diccionario_variables.csv', 'Diccionario', ['archivo', 'variable', 'etiqueta', 'tipo', 'codigos', 'n_con_dato', 'n_filas'], rows);
+}
+
+/** Columnas que son claves internas o identifican a usuarios: nunca se exportan. */
+const isInternalColumn = (column: string) =>
+  column === 'id' || column.endsWith('_id') || column.endsWith('_by') || column === 'request_hash' || column === 'medication_ids';
+
+const genericColumn = (column: string) =>
+  column === 'created_at' ? 'fecha_registro' : column === 'updated_at' ? 'fecha_modificacion' : column;
+
+type Coverage = Record<string, string>;
+
+const INTERNAL = 'EXCLUIDA: identificador interno, sustituido por un código anónimo';
+const USER = 'EXCLUIDA: identifica a un usuario';
+const PRIVATE = 'EXCLUIDA: confidencialidad';
+
+/** `to('a.csv', 'x y:z')` → x va a a.csv:x, y a a.csv:z. */
+function to(fileName: string, columns: string): Coverage {
+  return Object.fromEntries(
+    columns.split(' ').map((entry) => {
+      const [column, target = column] = entry.split(':');
+      return [column, `${fileName}: ${target}`];
+    }),
+  );
+}
+
+const excluded = (reason: string, columns: string): Coverage => Object.fromEntries(columns.split(' ').map((column) => [column, reason]));
+const STAMPS = 'created_at:fecha_registro updated_at:fecha_modificacion';
+
+/** Destino de cada columna de cada tabla con datos del estudio. */
+export const COLUMN_COVERAGE: Record<string, Coverage> = {
+  patients: {
+    ...excluded(INTERNAL, 'id'),
+    ...excluded(USER, 'created_by investigator_name'),
+    ...excluded(PRIVATE, 'birth_date'),
+    ...to('pacientes.csv', `study_code inclusion_date age_at_inclusion sex ${PATIENT_EXTRA_FIELDS.join(' ')} ${STAMPS}`),
+    ...to('textos_libres.csv', 'notes:texto'),
+  },
+  visits: {
+    ...excluded(INTERNAL, 'id patient_id'),
+    ...excluded(USER, 'created_by'),
+    ...to('visitas.csv', `visit_type visit_number visit_date scheduled_date visit_status extraordinary_reason ${STAMPS}`),
+    ...to('textos_libres.csv', 'notes:texto'),
+  },
+  clinical_assessments: {
+    ...excluded(INTERNAL, 'id visit_id'),
+    ...to('estratificaciones.csv', `systolic_bp diastolic_bp heart_rate weight_kg height_cm bmi waist_cm ldl_mg_dl hdl_mg_dl non_hdl_mg_dl fasting_glucose_mg_dl hba1c_pct score2_value framingham_value cv_risk_level smoker_status alcohol_use physical_activity_level diet_score safety_incidents adverse_events_count high_risk_medication_present age_years education_level pregnancy_postpartum race_ethnicity_risk hypertension_present cv_pathology_present comorbidities_present recent_cvd_12m hospital_er_use_12m physical_activity_pattern social_support_absent psychosocial_stress chronic_med_count recent_regimen_change regimen_complexity_present adherence_problem biological_sex ${STAMPS}`),
+  },
+  cmo_scores: {
+    ...excluded(INTERNAL, 'id visit_id measurement_id'),
+    ...excluded(USER, 'user_id calculated_by'),
+    ...to('estratificaciones.csv', 'score:score_cmo priority:nivel_cmo calculated_priority:nivel_cmo_calculado priority_override_reason level:cmo_level notes:cmo_notes recommendations:cmo_recommendations created_at:fecha_registro_cmo updated_at:fecha_modificacion_cmo'),
+    ...to('factores_cmo.csv', 'factors:code,label,points,rationale'),
+  },
+  interventions: {
+    ...excluded(INTERNAL, 'id visit_id'),
+    ...to('intervenciones.csv', `intervention_type intervention_domain priority_level delivered linked_to_cmo_level outcome notes intervention_pillar ${STAMPS}`),
+  },
+  questionnaire_responses: {
+    ...excluded(INTERNAL, 'id visit_id measurement_id'),
+    ...excluded(USER, 'user_id'),
+    ...to('cuestionarios.csv', `questionnaire_code:questionnaire_type responses:responses_raw ${STAMPS}`),
+  },
+  visit_process_records: {
+    ...excluded(INTERNAL, 'id patient_id visit_id'),
+    ...to('proceso_por_visita.csv', `${PROCESS_FIELDS.join(' ')} ${STAMPS}`),
+  },
+  patient_medications: {
+    ...excluded(INTERNAL, 'id patient_id medication_catalog_id catalog_concept_id catalog_product_id'),
+    ...to('medicacion_historico.csv', `dose_text frequency_text route_text indication start_date end_date is_active selection_source selected_label_snapshot ${STAMPS}`),
+    ...to('textos_libres.csv', 'notes:texto'),
+    ...to('medicacion_ficha_cima.csv', 'selected_source_payload:ficha_*'),
+  },
+  visit_medication_events: {
+    ...excluded(INTERNAL, 'id visit_id patient_medication_id'),
+    ...to('eventos_medicacion.csv', 'event_type old_value:*_antes new_value:*_despues created_at:fecha_evento'),
+  },
+  medication_catalog: {
+    ...excluded(INTERNAL, 'id'),
+    ...to('medicacion_historico.csv', `display_name:medication_name active_ingredient atc_code strength form route source:catalog_source source_code`),
+    ...excluded('EXCLUIDA: fecha técnica del catálogo', 'created_at updated_at'),
+  },
+  med_catalog_concepts: {
+    ...excluded(INTERNAL, 'id'),
+    ...excluded('EXCLUIDA: clave técnica del catálogo', 'fingerprint created_at updated_at'),
+    ...to('medicacion_historico.csv', CONCEPT_FIELDS.map((field) => `${field}:concepto_${field}`).join(' ')),
+  },
+  med_catalog_products: {
+    ...excluded(INTERNAL, 'id concept_id'),
+    ...excluded('EXCLUIDA: fecha técnica del catálogo', 'created_at updated_at'),
+    ...to('medicacion_historico.csv', PRODUCT_FIELDS.map((field) => `${field}:producto_${field}`).join(' ')),
+  },
+  visit_cost_items: {
+    ...excluded(INTERNAL, 'id patient_id visit_id catalog_item_id'),
+    ...excluded(USER, 'created_by'),
+    ...to('costes_por_visita.csv', `concept_label_snapshot:concepto quantity:cantidad unit_price_applied:precio_unitario_aplicado price_source:origen_precio price_applied_at:fecha_valoracion notes:observaciones ${STAMPS}`),
+  },
+  cost_catalog_items: {
+    ...excluded(INTERNAL, 'id'),
+    ...to('costes_por_visita.csv', 'code:catalog_code pricing_mode'),
+    ...excluded('EXCLUIDA: precio de referencia del catálogo, no aplicado a la visita', 'label unit_price notes is_active created_at updated_at'),
+  },
+  visit_plan_items: {
+    ...excluded(INTERNAL, 'id patient_id'),
+    ...excluded(USER, 'created_by'),
+    ...to('plan_visita.csv', `origin_visit_id:visit_id_origen completed_visit_id:visit_id_cierre kind label catalog_code status completed_at:fecha_cierre outcome_note dropped_reason ${STAMPS}`),
+  },
+  visit_documents: {
+    ...excluded(INTERNAL, 'id visit_id'),
+    ...excluded(USER, 'uploaded_by'),
+    ...excluded(PRIVATE, 'original_file_name stored_file_path'),
+    ...to('documentos_por_visita.csv', `mime_type file_size document_type ${STAMPS}`),
+    ...to('textos_libres.csv', 'notes:texto'),
+  },
+};
+
+/** Lo que queda fuera por completo. */
+const EXCLUDED_SOURCES: Array<[string, string]> = [
+  ['archivos PDF adjuntos (Storage)', 'no son datos tabulares y pueden contener identificadores; se exporta su relación'],
+  ['profiles', 'cuentas de usuario'],
+  ['measurements', 'anclaje técnico de los cuestionarios'],
+  ['questionnaire_measurement_map', 'tabla técnica'],
+  ['v_questionnaire_responses_patient', 'vista que repite questionnaire_responses'],
+  ['med_catalog_aliases, med_catalog_ingredients, med_catalog_concept_ingredients', 'catálogo auxiliar de búsqueda'],
+];
+
+const COVERAGE_SOURCES: Array<[keyof RawExportData, string]> = [
+  ['patients', 'patients'], ['visits', 'visits'], ['assessments', 'clinical_assessments'], ['cmoScores', 'cmo_scores'],
+  ['interventions', 'interventions'], ['questionnaires', 'questionnaire_responses'], ['processRecords', 'visit_process_records'],
+  ['medications', 'patient_medications'], ['medicationEvents', 'visit_medication_events'], ['medicationCatalog', 'medication_catalog'],
+  ['drugConcepts', 'med_catalog_concepts'], ['drugProducts', 'med_catalog_products'], ['costItems', 'visit_cost_items'],
+  ['costCatalog', 'cost_catalog_items'], ['planItems', 'visit_plan_items'], ['documents', 'visit_documents'],
+];
+
+/** Una fila por columna. Una columna nueva en la base de datos aparece como SIN EXPORTAR. */
+function buildCoverage(raw: RawExportData): ExportTable {
+  const rows = COVERAGE_SOURCES.flatMap(([key, tabla]) => {
+    const known = COLUMN_COVERAGE[tabla];
+    // `medication_catalog` llega además anidado dentro de cada medicamento.
+    const unknown = [...new Set((raw[key] ?? []).flatMap((row) => Object.keys(row)))].filter(
+      (column) => !known[column] && !(key === 'medications' && column === 'medication_catalog'),
+    );
+    return [
+      ...Object.entries(known).map(([columna, destino]) => ({ tabla, columna, destino })),
+      ...unknown.map((columna) => ({ tabla, columna, destino: 'SIN EXPORTAR: columna nueva; hay que ampliar la exportación' })),
+    ];
+  });
+  rows.push(...EXCLUDED_SOURCES.map(([tabla, reason]) => ({ tabla, columna: '*', destino: `EXCLUIDA: ${reason}` })));
+  return makeTable('cobertura_columnas.csv', 'Cobertura', ['tabla', 'columna', 'destino'], rows);
 }
 
 export function buildExportTables(raw: RawExportData): ExportTable[] {
@@ -729,6 +932,10 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       .map((medication, index) => [medication.id, `MED${String(index + 1).padStart(4, '0')}`]),
   );
   const medicationById = indexBy(patientMedications, (medication) => medication.id);
+  const catalogById = indexBy((raw.medicationCatalog ?? []) as Array<Row & { id: string }>, (item) => item.id);
+  const conceptById = indexBy((raw.drugConcepts ?? []) as Array<Row & { id: string }>, (item) => item.id);
+  const productById = indexBy((raw.drugProducts ?? []) as Array<Row & { id: string }>, (item) => item.id);
+  const costCatalogById = indexBy((raw.costCatalog ?? []) as Array<Row & { id: string }>, (item) => item.id);
   const processRecords = raw.processRecords as Array<Row & { visit_id: string }>;
   const processByVisitId = indexBy(processRecords, (record) => record.visit_id);
 
@@ -767,6 +974,10 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       observaciones: item.notes ?? '',
       visita_realizada: visit ? visitDone(visit) : '',
       visit_date_real: visit ? realVisitDate(visit) : '',
+      catalog_code: costCatalogById.get(item.catalog_item_id)?.code,
+      pricing_mode: costCatalogById.get(item.catalog_item_id)?.pricing_mode,
+      fecha_registro: item.created_at,
+      fecha_modificacion: (item as unknown as Row).updated_at,
     };
   });
   const costsByVisitId = costRows.reduce<Map<string, typeof costRows>>((acc, item) => {
@@ -812,6 +1023,8 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       PAM10_basal: pam10Basal,
       PAM10_final: pam10Final,
       delta_PAM10: pam10Basal !== null && pam10Final !== null ? pam10Final - pam10Basal : null,
+      fecha_registro: patient.created_at,
+      fecha_modificacion: (patient as unknown as Row).updated_at,
     };
   });
 
@@ -826,6 +1039,7 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     visita_realizada: visitDone(visit),
     extraordinary_reason: visit.extraordinary_reason,
     fecha_registro: visit.created_at,
+    fecha_modificacion: (visit as unknown as Row).updated_at,
   }));
 
   const stratificationCsvRows = visits.map((visit) => {
@@ -884,6 +1098,12 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       safety_incidents: assessment?.safety_incidents,
       fecha_registro: assessment?.created_at,
       fecha_modificacion: assessment?.updated_at,
+      age_years: (assessment as unknown as Row | undefined)?.age_years,
+      cmo_level: (score as unknown as Row | undefined)?.level,
+      cmo_notes: (score as unknown as Row | undefined)?.notes,
+      cmo_recommendations: (score as unknown as Row | undefined)?.recommendations,
+      fecha_registro_cmo: (score as unknown as Row | undefined)?.created_at,
+      fecha_modificacion_cmo: (score as unknown as Row | undefined)?.updated_at,
     };
   });
 
@@ -906,6 +1126,8 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     visit_date: visit?.visit_date,
     visita_realizada: visit ? visitDone(visit) : '',
     fecha_registro: intervention.created_at,
+    intervention_pillar: (intervention as unknown as Row).intervention_pillar,
+    fecha_modificacion: (intervention as unknown as Row).updated_at,
     };
   });
 
@@ -1077,6 +1299,8 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
   );
 
   const historyRows = patientMedications.map((medication) => ({
+    ...prefixed('concepto', conceptById.get((medication as unknown as Row).catalog_concept_id as string), CONCEPT_FIELDS),
+    ...prefixed('producto', productById.get((medication as unknown as Row).catalog_product_id as string), PRODUCT_FIELDS),
     ...pick(medication, ['dose_text', 'frequency_text', 'route_text', 'indication', 'start_date', 'end_date', 'is_active', 'selection_source', 'selected_label_snapshot']),
     ...pick(medication.medication_catalog ?? undefined, ['active_ingredient', 'atc_code', 'strength', 'form', 'route', 'source_code']),
     medication_id: medicationCodeById.get(medication.id),
@@ -1096,10 +1320,12 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       medication_name: medication?.medication_catalog?.display_name ?? medication?.selected_label_snapshot,
       event_type: event.event_type,
       fecha_evento: event.created_at,
-      ...Object.fromEntries(MEDICATION_CHANGE_FIELDS.flatMap((field) => [
+      ...Object.fromEntries([...MEDICATION_CHANGE_FIELDS, 'notes', 'selection_source'].flatMap((field) => [
         [`${field}_antes`, event.old_value?.[field]],
         [`${field}_despues`, event.new_value?.[field]],
       ])),
+      medicamento_antes: catalogById.get(event.old_value?.medication_catalog_id as string)?.display_name,
+      medicamento_despues: catalogById.get(event.new_value?.medication_catalog_id as string)?.display_name,
     };
   });
 
@@ -1111,6 +1337,7 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     visit_id_cierre: anonymizedVisitIdByRawId.get(item.completed_visit_id ?? ''),
     fecha_cierre: item.completed_at,
     fecha_registro: item.created_at,
+    fecha_modificacion: item.updated_at,
   }));
 
   // Solo metadatos: ni nombre ni ruta del archivo.
@@ -1119,6 +1346,7 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     ...visitKeys(document.visit_id),
     ...pick(document, ['document_type', 'mime_type', 'file_size']),
     fecha_registro: document.created_at,
+    fecha_modificacion: document.updated_at,
   }));
 
   const freeText = (origen: string, texto: unknown, patientId: string | undefined, visitId = '') =>
@@ -1129,6 +1357,50 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     ...patientMedications.flatMap((medication) => freeText('medicacion', medication.notes, anonymizedPatientIdByRawId.get(medication.patient_id))),
     ...documents.flatMap((document) => freeText('documento', document.notes, visitKeys(document.visit_id).patient_id, anonymizedVisitIdByRawId.get(document.visit_id))),
   ];
+
+  // Puntuaciones guardadas sin visita: no se pueden asignar a un paciente y van aparte.
+  const orphanRows = (scores.filter((score) => !anonymizedVisitIdByRawId.has(score.visit_id)) as unknown as Row[]).map((score, index) => ({
+    ...pick(score, ['score', 'priority', 'calculated_priority', 'priority_override_reason', 'level', 'notes', 'factors', 'recommendations']),
+    puntuacion_id: `S${String(index + 1).padStart(4, '0')}`,
+    fecha_registro: score.created_at,
+    fecha_modificacion: score.updated_at,
+  }));
+
+  // Ficha de CIMA guardada al seleccionar cada medicamento, una columna por dato.
+  const payloadOf = (medication: NormalizedPatientMedicationRow): Row | null => {
+    const payload = (medication as unknown as Row).selected_source_payload;
+    return payload && typeof payload === 'object' ? (payload as Row) : null;
+  };
+  const payloadKeys = [...new Set(patientMedications.flatMap((medication) => Object.keys(payloadOf(medication) ?? {})))].sort();
+  const payloadRows = patientMedications.flatMap((medication) => {
+    const payload = payloadOf(medication);
+    if (!payload) return [];
+    return [{
+      medication_id: medicationCodeById.get(medication.id),
+      patient_id: anonymizedPatientIdByRawId.get(medication.patient_id),
+      ...Object.fromEntries(payloadKeys.map((key) => [`ficha_${key}`, payload[key]])),
+    }];
+  });
+
+  const otherTables = OTHER_TABLES.flatMap(([key, tableName]) => {
+    const source = raw[key] ?? [];
+    if (source.length === 0) return [];
+    const rows = source.map((row) => {
+      const visit = visitById.get(row.visit_id as string);
+      const patientId = (row.patient_id as string | undefined) ?? visit?.patient_id;
+      const fields = Object.entries(row).filter(([column]) => !isInternalColumn(column));
+      return {
+        visit_id: anonymizedVisitIdByRawId.get(row.visit_id as string),
+        patient_id: anonymizedPatientIdByRawId.get(patientId ?? ''),
+        ...Object.fromEntries(fields.map(([column, value]) => [genericColumn(column), value])),
+        ...(Array.isArray(row.medication_ids)
+          ? { medication_ids: row.medication_ids.map((id) => medicationCodeById.get(String(id)) ?? '').join('|') }
+          : {}),
+      };
+    });
+    const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))];
+    return [makeTable(`${tableName}.csv`, tableName.slice(0, 31), columns, rows)];
+  });
 
   const VISIT_ID_COLUMNS = ['visit_id', 'patient_id', 'study_code', 'visit_type', 'visit_date'];
   const ASSESSMENT_COLUMNS = [
@@ -1145,22 +1417,24 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     makeTable('pacientes.csv', 'Pacientes', [
       'patient_id', 'study_code', 'inclusion_date', 'age_at_inclusion', 'sex', 'IEXPAC_basal', 'IEXPAC_final', 'delta_IEXPAC',
       'Morisky_basal', 'Morisky_final', 'EQ5Dvas_basal', 'EQ5Dvas_final', 'delta_EQ5Dvas',
-      ...PATIENT_EXTRA_FIELDS, 'PAM10_basal', 'PAM10_final', 'delta_PAM10',
+      ...PATIENT_EXTRA_FIELDS, 'PAM10_basal', 'PAM10_final', 'delta_PAM10', 'fecha_registro', 'fecha_modificacion',
     ], patientsCsvRows),
     makeTable('visitas.csv', 'Visitas', [
       'visit_id', 'patient_id', 'visit_type', 'visit_number', 'visit_date', 'scheduled_date',
-      'visit_status', 'visita_realizada', 'extraordinary_reason', 'fecha_registro',
+      'visit_status', 'visita_realizada', 'extraordinary_reason', 'fecha_registro', 'fecha_modificacion',
     ], visitsCsvRows),
     makeTable('estratificaciones.csv', 'Estratificacion', [
       'visit_id', 'patient_id', 'score_cmo', 'nivel_cmo', 'nivel_cmo_calculado', 'IEXPAC', 'Morisky', 'EQ5D_vas',
       ...ASSESSMENT_COLUMNS,
       'visita_realizada', 'priority_override_reason', 'alcohol_use', 'physical_activity_level', 'safety_incidents',
       'fecha_registro', 'fecha_modificacion',
+      'age_years', 'cmo_level', 'cmo_notes', 'cmo_recommendations', 'fecha_registro_cmo', 'fecha_modificacion_cmo',
     ], stratificationCsvRows),
     makeTable('intervenciones.csv', 'Intervenciones', [
       'intervention_id', 'visit_id', 'intervention_type', 'intervention_domain', 'cmo_pillar', 'priority_level', 'delivered',
       'linked_to_cmo_level', 'outcome', 'notes',
       'patient_id', 'study_code', 'visit_type', 'visit_date', 'visita_realizada', 'fecha_registro',
+      'intervention_pillar', 'fecha_modificacion',
     ], interventionsCsvRows),
     makeTable('cuestionarios.csv', 'Cuestionarios', [
       'patient_id', 'visit_id', 'visit_type', 'questionnaire_type', 'total_score', 'secondary_score', 'responses_raw',
@@ -1186,7 +1460,7 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     ...(raw.costItems ? [makeTable('costes_por_visita.csv', 'Costes', [
       'visit_id', 'patient_id', 'study_code', 'visit_type', 'visit_date', 'concepto', 'cantidad', 'precio_unitario_aplicado',
       'coste_total', 'estado_coste', 'origen_precio', 'fecha_valoracion', 'observaciones',
-      'visita_realizada', 'visit_date_real',
+      'visita_realizada', 'visit_date_real', 'catalog_code', 'pricing_mode', 'fecha_registro', 'fecha_modificacion',
     ], costRows)] : []),
     makeTable('cuestionarios_items.csv', 'CuestionariosItems', [...VISIT_ID_COLUMNS, ...ITEM_COLUMNS, 'score_iexpac', 'score_morisky', 'score_eq5d_vas', 'score_pam10'], itemRows),
     makeTable('proceso_por_visita.csv', 'ProcesoPorVisita', [
@@ -1197,19 +1471,28 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
       'medication_id', 'patient_id', 'study_code', 'medication_name', 'selected_label_snapshot', 'active_ingredient', 'atc_code',
       'strength', 'form', 'route', 'catalog_source', 'source_code', 'dose_text', 'frequency_text', 'route_text', 'indication',
       'start_date', 'end_date', 'is_active', 'selection_source', 'fecha_registro', 'fecha_modificacion',
+      ...CONCEPT_COLUMNS, ...PRODUCT_COLUMNS,
     ], historyRows),
     makeTable('eventos_medicacion.csv', 'EventosMedicacion', [
       'visit_id', 'patient_id', 'medication_id', 'medication_name', 'event_type', 'fecha_evento',
       ...MEDICATION_CHANGE_FIELDS.flatMap((field) => [`${field}_antes`, `${field}_despues`]),
+      ...MEDICATION_EXTRA_CHANGE_FIELDS.flatMap((field) => [`${field}_antes`, `${field}_despues`]),
     ], eventRows),
     ...(raw.planItems ? [makeTable('plan_visita.csv', 'PlanVisita', [
       'patient_id', 'visit_id_origen', 'kind', 'label', 'catalog_code', 'status', 'visit_id_cierre', 'fecha_cierre',
-      'outcome_note', 'dropped_reason', 'fecha_registro',
+      'outcome_note', 'dropped_reason', 'fecha_registro', 'fecha_modificacion',
     ], planRows)] : []),
     ...(raw.documents ? [makeTable('documentos_por_visita.csv', 'DocumentosPorVisita', [
-      'visit_id', 'patient_id', 'document_type', 'mime_type', 'file_size', 'fecha_registro',
+      'visit_id', 'patient_id', 'document_type', 'mime_type', 'file_size', 'fecha_registro', 'fecha_modificacion',
     ], documentRows)] : []),
     makeTable('textos_libres.csv', 'TextosLibres', ['patient_id', 'visit_id', 'origen', 'texto'], textRows),
+    makeTable('puntuaciones_sin_visita.csv', 'PuntuacionesSinVisita', [
+      'puntuacion_id', 'score', 'priority', 'calculated_priority', 'priority_override_reason', 'level', 'notes', 'factors',
+      'recommendations', 'fecha_registro', 'fecha_modificacion',
+    ], orphanRows),
+    makeTable('medicacion_ficha_cima.csv', 'FichaCIMA', ['medication_id', 'patient_id', ...payloadKeys.map((key) => `ficha_${key}`)], payloadRows),
+    ...otherTables,
+    buildCoverage(raw),
   ];
 
   const control = (tabla: string, source: Row[] | null, exported: number, motivo: string) => ({
@@ -1223,7 +1506,7 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     control('patients', raw.patients, patients.length, ''),
     control('visits', raw.visits, visits.length, ''),
     control('clinical_assessments', raw.assessments, assessments.filter((row) => visitById.has(row.visit_id)).length, 'evaluación sin visita asociada'),
-    control('cmo_scores', raw.cmoScores, scoreByVisitId.size, scores.length > linkedScores.length ? 'puntuación sin visita asociada' : 'más de una puntuación para la misma visita'),
+    control('cmo_scores', raw.cmoScores, scoreByVisitId.size + orphanRows.length, 'más de una puntuación para la misma visita'),
     control('interventions', raw.interventions, interventionsCsvRows.length, ''),
     control('questionnaire_responses', raw.questionnaires, questionnaires.length, 'sin visita asociada o código de cuestionario no reconocido'),
     control('visit_process_records', raw.processRecords, processRows.length, ''),
@@ -1232,6 +1515,16 @@ export function buildExportTables(raw: RawExportData): ExportTable[] {
     control('visit_cost_items', raw.costItems, costRows.length, ''),
     control('visit_plan_items', raw.planItems, planRows.length, ''),
     control('visit_documents', raw.documents, documentRows.length, 'documento sin visita asociada'),
+    ...([
+      ['medication_catalog', raw.medicationCatalog, patientMedications.map((row) => row.medication_catalog_id)],
+      ['med_catalog_concepts', raw.drugConcepts, patientMedications.map((row) => (row as unknown as Row).catalog_concept_id)],
+      ['med_catalog_products', raw.drugProducts, patientMedications.map((row) => (row as unknown as Row).catalog_product_id)],
+      ['cost_catalog_items', raw.costCatalog, (raw.costItems ?? []).map((row) => row.catalog_item_id)],
+    ] as Array<[string, Row[] | null | undefined, unknown[]]>).map(([name, source, usedIds]) => {
+      const used = new Set(usedIds);
+      return control(name, source ?? null, (source ?? []).filter((row) => used.has(row.id)).length, 'catálogo de referencia: solo cuentan las filas usadas');
+    }),
+    ...OTHER_TABLES.map(([key, tableName]) => control(tableName, raw[key] ?? null, raw[key]?.length ?? 0, '')),
   ]));
 
   tables.push(buildDictionary(tables));
